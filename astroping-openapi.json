@@ -1,0 +1,530 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Router Ping API",
+    "description": "WebSocket-based ping service with HTTP REST API. Features: ICMP ping, TCP port scanning (80,443,22,8000,8080), selective checks via check_ports parameter, auto-generated tokens, parallel processing (50-100 workers), 1s timeouts.",
+    "version": "2.1.0"
+  },
+  "servers": [
+    {
+      "url": "https://anyone-cdn-m1rdol.ru:8000",
+      "description": "Current server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Client authentication token"
+      },
+      "AdminAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Admin authentication token"
+      }
+    },
+    "schemas": {
+      "PingRequest": {
+        "type": "object",
+        "required": ["ip_pool"],
+        "properties": {
+          "ip_pool": {
+            "type": "array",
+            "items": {"type": "string"},
+            "example": ["8.8.8.8", "1.1.1.1"]
+          },
+          "router_name": {
+            "type": "string",
+            "description": "Router selection: 'server' (server-side), 'auto' (automatic), or router name",
+            "example": "auto"
+          },
+          "check_ports": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "List of ports/protocols to check: ['80','443'], ['icmp','80'], ['8000'], ['all'] or empty for all",
+            "example": ["80", "443"]
+          }
+        }
+      },
+      "PingResponse": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/PingResult"}
+          }
+        }
+      },
+      "PingResult": {
+        "type": "object",
+        "properties": {
+          "ip": {"type": "string", "example": "8.8.8.8", "description": "Original target (domain name or IP address)"},
+          "resolved_ip": {"type": "string", "example": "8.8.8.8", "description": "Resolved IP address if 'ip' is a domain name"},
+          "status": {"type": "boolean", "example": true, "description": "true if host is reachable, false otherwise"},
+          "router_name": {"type": "string", "example": "router-us-west", "description": "Name of router that performed the ping, or 'server' for server-side ping"},
+          "interface": {"type": "string", "example": "eth0", "description": "Network interface used for ping (interface name on Linux, IP address on Windows)"},
+          "port_80": {"type": "string", "example": "open"},
+          "port_443": {"type": "string", "example": "open"},
+          "port_22": {"type": "string", "example": "closed"},
+          "port_8000": {"type": "string", "example": "open"},
+          "port_8080": {"type": "string", "example": "filtered"},
+          "ICMP": {"type": "string", "example": "5.2 ms"}
+        }
+      },
+      "Router": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "example": 1},
+          "name": {"type": "string", "example": "router-us-west"},
+          "token": {"type": "string", "example": "abc123...", "description": "Auto-generated secure token (64 hex chars)" },
+          "status": {"type": "string", "enum": ["online", "offline"], "example": "online"},
+          "platform": {"type": "string", "example": "linux/arm64"},
+          "blocked": {"type": "boolean", "example": false, "description": "Whether router is blocked"},
+          "last_seen": {"type": "string", "format": "date-time"}
+        }
+      },
+      "Client": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "integer", "example": 1},
+          "name": {"type": "string", "example": "client-app-1"},
+          "token": {"type": "string", "example": "xyz789...", "description": "Auto-generated secure token (64 hex chars)"},
+          "blocked": {"type": "boolean", "example": false, "description": "Whether client is blocked"},
+          "created_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {"type": "string", "example": "Invalid request"}
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/ping": {
+      "get": {
+        "summary": "Execute ping request",
+        "description": "Send ping requests using GET with query parameters. Requires client authentication via Authorization Bearer header.",
+        "security": [{"BearerAuth": []}],
+        "parameters": [
+          {
+            "name": "ip_pool",
+            "in": "query",
+            "required": true,
+            "schema": {"type": "string"},
+            "description": "Comma-separated list of IP addresses to ping",
+            "example": "8.8.8.8,1.1.1.1"
+          },
+          {
+            "name": "router_name",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string", "default": "auto"},
+            "description": "Router selection: 'server' (server-side), 'auto' (automatic), or router name",
+            "example": "auto"
+          },
+          {
+            "name": "check_ports",
+            "in": "query",
+            "required": false,
+            "schema": {"type": "string"},
+            "description": "Comma-separated list of ports/protocols to check: '80,443', 'icmp,80', '8000', 'all' (default)",
+            "example": "80,443"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ping results",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/PingResponse"}
+              }
+            }
+          },
+          "400": {"description": "Bad request - Missing required parameters"},
+          "401": {"description": "Unauthorized - Invalid or missing token"},
+          "404": {"description": "Router not found"},
+          "429": {"description": "Too many requests - Rate limit exceeded"},
+          "500": {"description": "Internal server error"},
+          "503": {"description": "Service unavailable - No routers available"}
+        }
+      }
+    },
+    "/api/routers": {
+      "get": {
+        "summary": "List online routers",
+        "description": "Get a list of all currently online routers. Requires client authentication via Authorization Bearer header.",
+        "security": [{"BearerAuth": []}],
+        "responses": {
+          "200": {
+            "description": "List of online routers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "routers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {"type": "string"},
+                          "platform": {"type": "string"},
+                          "status": {"type": "string"}
+                        }
+                      }
+                    },
+                    "count": {"type": "integer"}
+                  }
+                }
+              }
+            }
+          },
+          "401": {"description": "Unauthorized - client token required"},
+          "429": {"description": "Too many requests"}
+        }
+      }
+    },
+    "/api/whois": {
+      "get": {
+        "summary": "Whois query",
+        "description": "Perform whois lookup for domain, IP address, or ASN. Requires client authentication via Authorization Bearer header.",
+        "security": [{"BearerAuth": []}],
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {"type": "string"},
+            "description": "Domain name, IP address (IPv4/IPv6), or ASN (e.g., 'example.com', '8.8.8.8', '2001:dc7::1', 'AS60614', or '60614')"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whois information",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "query": {"type": "string", "example": "example.com"},
+                    "parsed": {
+                      "type": "object",
+                      "description": "Parsed whois information",
+                      "properties": {
+                        "domain": {
+                          "type": "object",
+                          "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "extension": {"type": "string"},
+                            "whois_server": {"type": "string"},
+                            "status": {"type": "array", "items": {"type": "string"}},
+                            "name_servers": {"type": "array", "items": {"type": "string"}},
+                            "dnssec": {"type": "boolean"},
+                            "created_date": {"type": "string"},
+                            "expiration_date": {"type": "string"},
+                            "updated_date": {"type": "string"}
+                          }
+                        },
+                        "registrar": {
+                          "type": "object",
+                          "description": "Registrar contact information"
+                        },
+                        "registrant": {
+                          "type": "object",
+                          "description": "Registrant contact information"
+                        },
+                        "administrative": {
+                          "type": "object",
+                          "description": "Administrative contact information"
+                        },
+                        "technical": {
+                          "type": "object",
+                          "description": "Technical contact information"
+                        },
+                        "dns": {
+                          "type": "object",
+                          "description": "DNS records (A, AAAA, TXT) - only for domains",
+                          "properties": {
+                            "a_records": {"type": "array", "items": {"type": "string"}, "description": "IPv4 addresses"},
+                            "aaaa_records": {"type": "array", "items": {"type": "string"}, "description": "IPv6 addresses"},
+                            "txt_records": {"type": "array", "items": {"type": "string"}, "description": "TXT records"}
+                          }
+                        },
+                        "ip": {
+                          "type": "object",
+                          "description": "IP information (PTR records, reverse DNS) - only for IP addresses",
+                          "properties": {
+                            "ptr_records": {"type": "array", "items": {"type": "string"}, "description": "PTR records (reverse DNS hostnames)"}
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"description": "Bad request - query parameter required"},
+          "401": {"description": "Unauthorized - client token required"},
+          "500": {"description": "Internal server error - whois query failed"}
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "summary": "Server status (Admin)",
+        "description": "Get server health and connection statistics. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "responses": {
+          "200": {
+            "description": "Server status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {"type": "string", "example": "ok"},
+                    "routers_online": {"type": "integer", "example": 3},
+                    "clients_connected": {"type": "integer", "example": 5}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/routers": {
+      "get": {
+        "summary": "List all routers (admin)",
+        "description": "Get list of all routers. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "responses": {
+          "200": {
+            "description": "List of all routers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {"$ref": "#/components/schemas/Router"}
+                }
+              }
+            }
+          },
+          "401": {"description": "Unauthorized"}
+        }
+      },
+      "post": {
+        "summary": "Create router (admin)",
+        "description": "Create a new router. Token is always auto-generated automatically. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": {"type": "string", "example": "router-eu-central"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Router created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Router"}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Update router (admin)",
+        "description": "Update router name or blocked status. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "integer", "example": 1, "description": "Router ID"},
+                  "name": {"type": "string", "example": "router-us-west", "description": "New router name (optional)"},
+                  "blocked": {"type": "boolean", "example": false, "description": "Block/unblock router (optional)"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Router updated",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Router"}
+              }
+            }
+          },
+          "400": {"description": "Bad request - id is required"},
+          "404": {"description": "Router not found"}
+        }
+      },
+      "delete": {
+        "summary": "Delete router (admin)",
+        "description": "Delete router by ID. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "integer", "example": 1, "description": "Router ID"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {"description": "Router deleted"},
+          "400": {"description": "Bad request - id is required"},
+          "404": {"description": "Router not found"}
+        }
+      }
+    },
+    "/api/admin/clients": {
+      "get": {
+        "summary": "List all clients (admin)",
+        "description": "Get list of all clients. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "responses": {
+          "200": {
+            "description": "List of clients",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {"$ref": "#/components/schemas/Client"}
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Create client (admin)",
+        "description": "Create a new client. Token is always auto-generated automatically. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                  "name": {"type": "string", "example": "mobile-app"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Client created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Client"}
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Update client (admin)",
+        "description": "Update client name or blocked status. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "integer", "example": 1, "description": "Client ID"},
+                  "name": {"type": "string", "example": "client-app-2", "description": "New client name (optional)"},
+                  "blocked": {"type": "boolean", "example": false, "description": "Block/unblock client (optional)"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Client updated",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Client"}
+              }
+            }
+          },
+          "400": {"description": "Bad request - id is required"},
+          "404": {"description": "Client not found"}
+        }
+      },
+      "delete": {
+        "summary": "Delete client (admin)",
+        "description": "Delete client by ID. Requires admin authentication via Authorization Bearer header.",
+        "security": [{"AdminAuth": []}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": {"type": "integer", "example": 1, "description": "Client ID"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {"description": "Client deleted"},
+          "400": {"description": "Bad request - id is required"},
+          "404": {"description": "Client not found"}
+        }
+      }
+    },
+    "/ws": {
+      "get": {
+        "summary": "WebSocket connection",
+        "description": "Establish WebSocket connection for real-time ping operations. Routers connect with 'router' protocol and token query param. Clients use default protocol.",
+        "parameters": [
+          {"name": "token", "in": "query", "required": true, "schema": {"type": "string"}},
+          {"name": "Sec-WebSocket-Protocol", "in": "header", "schema": {"type": "string", "enum": ["router"]}, "description": "Use 'router' for router clients"}
+        ],
+        "responses": {
+          "101": {"description": "Switching Protocols - WebSocket connection established"},
+          "401": {"description": "Unauthorized - Invalid token"},
+          "403": {"description": "Forbidden - Invalid protocol"}
+        }
+      }
+    }
+  }
+}
